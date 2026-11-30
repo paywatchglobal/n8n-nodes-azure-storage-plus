@@ -35,7 +35,7 @@ export class AzureStoragePlus implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'Azure Storage Plus',
 		name: 'azureStoragePlus',
-		icon: 'file:azureStorage.svg',
+		icon: { light: 'file:azureStorage.svg', dark: 'file:azureStorage.svg' },
 		group: ['input'],
 		version: 1,
 		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',

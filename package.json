@@ -3,7 +3,7 @@
     "version": "0.3.0",
     "description": "n8n community node for Azure Blob Storage with service principal auth, prefix filtering, and extended operations",
     "license": "MIT",
-    "homepage": "",
+    "homepage": "https://github.com/paywatchglobal/n8n-nodes-azure-storage-plus",
     "keywords": [
         "n8n-community-node-package"
     ],
@@ -40,11 +40,11 @@
         "xml2js": "^0.6.2"
     },
     "devDependencies": {
-        "@n8n/node-cli": "^0.31.0",
+        "@n8n/node-cli": "^0.58.8",
         "@types/xml2js": "^0.4.14",
         "eslint": "9.39.4",
-        "prettier": "3.8.3",
-        "release-it": "^20.0.1",
+        "prettier": "^3.10.1",
+        "release-it": "^21.1.3",
         "typescript": "5.9.3"
     },
     "peerDependencies": {
