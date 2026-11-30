@@ -1,4 +1,12 @@
-import { createHmac } from 'crypto';
+import {
+	constants,
+	createHash,
+	createHmac,
+	createPrivateKey,
+	randomUUID,
+	sign,
+	X509Certificate,
+} from 'crypto';
 
 import type {
 	ICredentialDataDecryptedObject,
@@ -25,43 +33,145 @@ const BLOB_SAS_PERMISSION_ORDER = 'racwdxtmey';
 // User-delegation keys cannot exceed 7 days of validity.
 const USER_DELEGATION_KEY_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 
-// Token cache - avoids re-fetching on every API call within the same execution
-let cachedToken: { token: string; expiresAt: number } | null = null;
+const TOKEN_SCOPE = 'https://storage.azure.com/.default';
+const TOKEN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+const CLIENT_ASSERTION_LIFETIME_S = 10 * 60;
 
-async function getAccessToken(
-	context: IExecuteFunctions | ILoadOptionsFunctions,
-): Promise<string> {
-	// Return cached token if still valid (with 5-minute buffer)
-	if (cachedToken && Date.now() < cachedToken.expiresAt - 5 * 60 * 1000) {
-		return cachedToken.token;
+interface AzureStoragePlusCredentials {
+	tenantId: string;
+	clientId: string;
+	authMethod?: 'clientSecret' | 'certificate';
+	clientSecret?: string;
+	certificate?: string;
+	privateKey?: string;
+	privateKeyPassphrase?: string;
+}
+
+// One cached token per credential. A single module-level token would be handed to
+// every Azure Storage Plus credential in the n8n process, so a workflow could act as
+// another credential's app registration. The key hashes the credential material, so
+// editing a credential (new secret or certificate) fetches a fresh token.
+const tokenCache = new Map<string, { token: string; expiresAt: number }>();
+
+function tokenCacheKey(credentials: AzureStoragePlusCredentials): string {
+	const material =
+		credentials.authMethod === 'certificate'
+			? `${credentials.certificate ?? ''}\n${credentials.privateKey ?? ''}`
+			: (credentials.clientSecret ?? '');
+	return createHash('sha256')
+		.update(
+			[
+				credentials.tenantId,
+				credentials.clientId,
+				credentials.authMethod ?? 'clientSecret',
+				material,
+			].join('\u0000'),
+		)
+		.digest('hex');
+}
+
+const base64url = (value: string | Buffer) => Buffer.from(value).toString('base64url');
+
+/**
+ * Signed JWT that proves possession of the app registration's certificate
+ * (Microsoft identity platform "certificate credentials": PS256 with an x5t#S256
+ * thumbprint header). Throws on input that cannot work, before any network call.
+ */
+export function buildClientAssertion(options: {
+	tenantId: string;
+	clientId: string;
+	certificatePem: string;
+	privateKeyPem: string;
+	privateKeyPassphrase?: string;
+	now?: number;
+}): string {
+	const certificate = new X509Certificate(options.certificatePem);
+	const key = createPrivateKey({
+		key: options.privateKeyPem,
+		passphrase: options.privateKeyPassphrase || undefined,
+	});
+	if (key.asymmetricKeyType !== 'rsa') {
+		throw new Error('Microsoft Entra ID certificate credentials must use an RSA key');
+	}
+	if (!certificate.checkPrivateKey(key)) {
+		throw new Error('The private key does not belong to the certificate');
 	}
 
-	const credentials =
-		(await context.getCredentials('azureBlobStoragePlusApi')) as ICredentialDataDecryptedObject;
-	const { tenantId, clientId, clientSecret } = credentials as {
-		tenantId: string;
-		clientId: string;
-		clientSecret: string;
+	const issuedAt = Math.floor((options.now ?? Date.now()) / 1000);
+	const header = {
+		alg: 'PS256',
+		typ: 'JWT',
+		'x5t#S256': createHash('sha256').update(certificate.raw).digest('base64url'),
+	};
+	const payload = {
+		aud: `https://login.microsoftonline.com/${options.tenantId}/oauth2/v2.0/token`,
+		iss: options.clientId,
+		sub: options.clientId,
+		jti: randomUUID(),
+		iat: issuedAt,
+		nbf: issuedAt,
+		exp: issuedAt + CLIENT_ASSERTION_LIFETIME_S,
 	};
 
-	const body = new URLSearchParams({
+	const signingInput = `${base64url(JSON.stringify(header))}.${base64url(JSON.stringify(payload))}`;
+	const signature = sign('sha256', Buffer.from(signingInput), {
+		key,
+		padding: constants.RSA_PKCS1_PSS_PADDING,
+		saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
+	});
+	return `${signingInput}.${signature.toString('base64url')}`;
+}
+
+export async function getAccessToken(
+	context: IExecuteFunctions | ILoadOptionsFunctions,
+): Promise<string> {
+	const credentials = (await context.getCredentials(
+		'azureBlobStoragePlusApi',
+	)) as unknown as AzureStoragePlusCredentials;
+
+	const key = tokenCacheKey(credentials);
+	const cached = tokenCache.get(key);
+	if (cached && Date.now() < cached.expiresAt - TOKEN_REFRESH_MARGIN_MS) {
+		return cached.token;
+	}
+
+	const form: Record<string, string> = {
 		grant_type: 'client_credentials',
-		client_id: clientId,
-		client_secret: clientSecret,
-		scope: 'https://storage.azure.com/.default',
-	}).toString();
+		client_id: credentials.clientId,
+		scope: TOKEN_SCOPE,
+	};
+
+	if (credentials.authMethod === 'certificate') {
+		try {
+			form.client_assertion_type = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer';
+			form.client_assertion = buildClientAssertion({
+				tenantId: credentials.tenantId,
+				clientId: credentials.clientId,
+				certificatePem: credentials.certificate ?? '',
+				privateKeyPem: credentials.privateKey ?? '',
+				privateKeyPassphrase: credentials.privateKeyPassphrase,
+			});
+		} catch (error) {
+			throw new NodeOperationError(
+				context.getNode(),
+				`Azure Storage Plus certificate credential is not usable: ${(error as Error).message}`,
+			);
+		}
+	} else {
+		form.client_secret = credentials.clientSecret ?? '';
+	}
 
 	const response = (await context.helpers.httpRequest({
 		method: 'POST',
-		url: `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`,
+		url: `https://login.microsoftonline.com/${credentials.tenantId}/oauth2/v2.0/token`,
 		headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-		body,
-	})) as { access_token: string; expires_in: number };
+		body: new URLSearchParams(form).toString(),
+	})) as { access_token: string; expires_in: number | string };
 
-	cachedToken = {
+	tokenCache.set(key, {
 		token: response.access_token,
-		expiresAt: Date.now() + response.expires_in * 1000,
-	};
+		expiresAt: Date.now() + Number(response.expires_in) * 1000,
+	});
 
 	return response.access_token;
 }
