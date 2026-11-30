@@ -1,8 +1,6 @@
 # @paywatchglobal/n8n-nodes-azure-storage-plus
 
-This is an n8n community node. It lets you use _app/service name_ in your n8n workflows.
-
-_App/service name_ is _one or two sentences describing the service this node integrates with_.
+This is an n8n community node. It lets you use Azure Blob Storage in your n8n workflows, authenticating as a Microsoft Entra ID app registration (service principal) instead of a storage account key.
 
 [n8n](https://n8n.io/) is a [fair-code licensed](https://docs.n8n.io/sustainable-use-license/) workflow automation platform.
 
@@ -24,7 +22,16 @@ _List the operations supported by your node._
 
 ## Credentials
 
-_If users need to authenticate with the app/service, provide details here. You should include prerequisites (such as signing up with the service), available authentication methods, and how to set them up._
+Create an **Azure Blob Storage Plus API** credential with the storage account URL, the tenant ID and the app registration's client ID, then pick how the app proves its identity:
+
+| Authentication | Fields | Notes |
+|---|---|---|
+| Client Secret (default) | Client Secret | Credentials saved before 0.3.0 use this. |
+| Certificate | Certificate (PEM), Private Key (PEM), optional passphrase | RSA only. Upload the certificate (public part) to the app registration under *Certificates & secrets*. The node signs a client assertion (PS256, `x5t#S256`); the private key never leaves n8n. |
+
+The app registration needs a data-plane role on the storage account or container, for example *Storage Blob Data Reader* or *Storage Blob Data Contributor*. **Generate SAS URL** also needs *Storage Blob Delegator* on the account, because it signs with a user-delegation key.
+
+Access tokens are cached per credential (tenant, client ID and secret or certificate), so different credentials in one n8n instance never share a token.
 
 ## Compatibility
 
@@ -43,4 +50,4 @@ _By the time users are looking for community nodes, they probably already know n
 
 ## Version history
 
-_This is another optional section. If your node has multiple versions, include a short description of available versions and what changed, as well as any compatibility impact._
+See [CHANGELOG.md](CHANGELOG.md).

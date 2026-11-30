@@ -2,7 +2,7 @@
 	"node": "@paywatchglobal/n8n-nodes-azure-storage-plus",
 	"nodeVersion": "1.0",
 	"codexVersion": "1.0",
-	"categories": ["Development", "Developer Tools"],
+	"categories": ["Data & Storage", "Development"],
 	"resources": {
 		"credentialDocumentation": [
 			{

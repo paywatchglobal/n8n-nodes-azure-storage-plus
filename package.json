@@ -1,9 +1,9 @@
 {
     "name": "@paywatchglobal/n8n-nodes-azure-storage-plus",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "n8n community node for Azure Blob Storage with service principal auth, prefix filtering, and extended operations",
     "license": "MIT",
-    "homepage": "",
+    "homepage": "https://github.com/paywatchglobal/n8n-nodes-azure-storage-plus",
     "keywords": [
         "n8n-community-node-package"
     ],
@@ -20,7 +20,8 @@
         "build:watch": "tsc --watch",
         "dev": "n8n-node dev",
         "lint": "n8n-node lint",
-        "lint:fix": "n8n-node lint --fix"
+        "lint:fix": "n8n-node lint --fix",
+        "test": "npm run build && node --test \"test/**/*.test.mjs\""
     },
     "files": [
         "dist"
@@ -39,12 +40,11 @@
         "xml2js": "^0.6.2"
     },
     "devDependencies": {
-        "@n8n/node-cli": "^0.31.0",
+        "@n8n/node-cli": "^0.58.8",
         "@types/xml2js": "^0.4.14",
-        "eslint": "9.39.4",
-        "prettier": "3.8.3",
-        "release-it": "^20.0.1",
-        "typescript": "5.9.3"
+        "eslint": "^10.16.0",
+        "prettier": "^3.10.1",
+        "typescript": "^6.0.3"
     },
     "peerDependencies": {
         "n8n-workflow": "*"
