@@ -19,17 +19,14 @@ import {
 	generateBlobUserDelegationSas,
 	getBlobs,
 	getContainers,
+	getStorageAccess,
 	parseBlobList,
 	parseContainerList,
 	parseHeaders,
 	resolveResourceLocator,
 } from './GenericFunctions';
-import {
-	blobFields,
-	blobOperations,
-	containerFields,
-	containerOperations,
-} from './descriptions';
+import { loadRegistry } from '../shared/bindings';
+import { blobFields, blobOperations, containerFields, containerOperations } from './descriptions';
 
 export class AzureStoragePlus implements INodeType {
 	description: INodeTypeDescription = {
@@ -39,8 +36,7 @@ export class AzureStoragePlus implements INodeType {
 		group: ['input'],
 		version: 1,
 		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
-		description:
-			'Interact with Azure Blob Storage using service principal authentication',
+		description: 'Interact with Azure Blob Storage using service principal authentication',
 		defaults: {
 			name: 'Azure Storage Plus',
 		},
@@ -52,9 +48,48 @@ export class AzureStoragePlus implements INodeType {
 				name: 'azureBlobStoragePlusApi',
 				required: true,
 				testedBy: 'azureBlobStoragePlusApiTest',
+				displayOptions: { show: { authentication: ['appRegistration'] } },
+			},
+			{
+				name: 'paywatchWorkloadIdentityApi',
+				required: true,
+				testedBy: 'paywatchWorkloadIdentityTest',
+				displayOptions: { show: { authentication: ['paywatchWorkloadIdentity'] } },
 			},
 		],
 		properties: [
+			{
+				displayName: 'Authentication',
+				name: 'authentication',
+				type: 'options',
+				noDataExpression: true,
+				options: [
+					{
+						name: 'Paywatch Workload Identity',
+						value: 'paywatchWorkloadIdentity',
+						description:
+							"The n8n pod's workload identity, bound to this workflow in AKS-Terraform. No secret.",
+					},
+					{
+						name: 'App Registration',
+						value: 'appRegistration',
+						description: 'Client secret or certificate of an Entra app registration',
+					},
+				],
+				// Nodes saved before 0.4.0 have no value here and keep their app registration.
+				default: 'appRegistration',
+			},
+			{
+				displayName: 'Storage Account',
+				name: 'storageAccount',
+				type: 'string',
+				noDataExpression: true,
+				default: '',
+				placeholder: 'https://myaccount.blob.core.windows.net',
+				description:
+					"Leave empty when the identity is granted exactly one storage account. Must be one of the identity's granted accounts.",
+				displayOptions: { show: { authentication: ['paywatchWorkloadIdentity'] } },
+			},
 			{
 				displayName: 'Resource',
 				name: 'resource',
@@ -75,19 +110,45 @@ export class AzureStoragePlus implements INodeType {
 
 	methods = {
 		credentialTest: {
+			// No workflow context here, so no token can be minted: check the registry and the
+			// identity name. The workflow binding is enforced when the node runs.
+			async paywatchWorkloadIdentityTest(
+				this: ICredentialTestFunctions,
+				credential: ICredentialsDecrypted,
+			): Promise<INodeCredentialTestResult> {
+				try {
+					const identity = String(
+						(credential.data as { identity?: string } | undefined)?.identity ?? '',
+					).trim();
+					const binding = Object.prototype.hasOwnProperty.call(loadRegistry().identities, identity)
+						? loadRegistry().identities[identity]
+						: undefined;
+					if (!binding) {
+						return {
+							status: 'Error',
+							message: `Identity "${identity}" is not in this instance's identity registry`,
+						};
+					}
+					const blob = binding.blob?.endpoints.join(', ') || 'none';
+					return {
+						status: 'OK',
+						message: `Identity found. Blob storage: ${blob}. Bound to ${binding.workflowIds.length} workflow(s).`,
+					};
+				} catch (error) {
+					return { status: 'Error', message: (error as Error).message };
+				}
+			},
 			async azureBlobStoragePlusApiTest(
 				this: ICredentialTestFunctions,
 				credential: ICredentialsDecrypted,
 			): Promise<INodeCredentialTestResult> {
-				const credentials =
-					credential.data as ICredentialDataDecryptedObject;
-				const { tenantId, clientId, clientSecret, storageAccountUrl } =
-					credentials as {
-						tenantId: string;
-						clientId: string;
-						clientSecret: string;
-						storageAccountUrl: string;
-					};
+				const credentials = credential.data as ICredentialDataDecryptedObject;
+				const { tenantId, clientId, clientSecret, storageAccountUrl } = credentials as {
+					tenantId: string;
+					clientId: string;
+					clientSecret: string;
+					storageAccountUrl: string;
+				};
 
 				try {
 					const body = new URLSearchParams({
@@ -217,12 +278,11 @@ async function executeContainerCreate(
 	}
 
 	if (options.metadata) {
-		const metadataEntries = (
-			(options.metadata as IDataObject).metadataValues as Array<{
+		const metadataEntries =
+			((options.metadata as IDataObject).metadataValues as Array<{
 				key: string;
 				value: string;
-			}>
-		) || [];
+			}>) || [];
 		for (const entry of metadataEntries) {
 			if (entry.key) {
 				headers[`x-ms-meta-${entry.key}`] = entry.value;
@@ -253,9 +313,7 @@ async function executeContainerDelete(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
 
 	const response = await azureStorageApiRequest.call(
 		this,
@@ -274,9 +332,7 @@ async function executeContainerGet(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
 
 	const response = await azureStorageApiRequest.call(
 		this,
@@ -324,13 +380,7 @@ async function executeContainerGetAll(
 		const limit = this.getNodeParameter('limit', i) as number;
 		qs.maxresults = limit;
 
-		const response = await azureStorageApiRequest.call(
-			this,
-			'GET',
-			'/',
-			undefined,
-			qs,
-		);
+		const response = await azureStorageApiRequest.call(this, 'GET', '/', undefined, qs);
 		const parsed = await parseContainerList(response.body as string);
 
 		for (const container of parsed.containers) {
@@ -346,9 +396,7 @@ async function executeBlobCreate(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
 	const blobName = this.getNodeParameter('blobName', i) as string;
 	const from = this.getNodeParameter('from', i) as string;
 	const options = this.getNodeParameter('options', i, {}) as IDataObject;
@@ -362,12 +410,11 @@ async function executeBlobCreate(
 	}
 
 	if (options.metadata) {
-		const metadataEntries = (
-			(options.metadata as IDataObject).metadataValues as Array<{
+		const metadataEntries =
+			((options.metadata as IDataObject).metadataValues as Array<{
 				key: string;
 				value: string;
-			}>
-		) || [];
+			}>) || [];
 		for (const entry of metadataEntries) {
 			if (entry.key) {
 				headers[`x-ms-meta-${entry.key}`] = entry.value;
@@ -376,12 +423,11 @@ async function executeBlobCreate(
 	}
 
 	if (options.tags) {
-		const tagEntries = (
-			(options.tags as IDataObject).tagValues as Array<{
+		const tagEntries =
+			((options.tags as IDataObject).tagValues as Array<{
 				key: string;
 				value: string;
-			}>
-		) || [];
+			}>) || [];
 		if (tagEntries.length > 0) {
 			const tagsObj: IDataObject = {};
 			for (const entry of tagEntries) {
@@ -396,10 +442,7 @@ async function executeBlobCreate(
 	let body: Buffer | undefined;
 
 	if (from === 'binary') {
-		const binaryPropertyName = this.getNodeParameter(
-			'binaryPropertyName',
-			i,
-		) as string;
+		const binaryPropertyName = this.getNodeParameter('binaryPropertyName', i) as string;
 		const binaryData = this.helpers.assertBinaryData(i, binaryPropertyName);
 		body = await this.helpers.getBinaryDataBuffer(i, binaryPropertyName);
 
@@ -440,18 +483,10 @@ async function executeBlobDelete(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
-	const blob = resolveResourceLocator(
-		this.getNodeParameter('blob', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
+	const blob = resolveResourceLocator(this.getNodeParameter('blob', i) as string);
 
-	const response = await azureStorageApiRequest.call(
-		this,
-		'DELETE',
-		`/${container}/${blob}`,
-	);
+	const response = await azureStorageApiRequest.call(this, 'DELETE', `/${container}/${blob}`);
 
 	returnData.push({
 		json: { success: true, container, blob, ...parseHeaders(response.headers) },
@@ -464,16 +499,9 @@ async function executeBlobGet(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
-	const blob = resolveResourceLocator(
-		this.getNodeParameter('blob', i) as string,
-	);
-	const binaryPropertyName = this.getNodeParameter(
-		'binaryPropertyName',
-		i,
-	) as string;
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
+	const blob = resolveResourceLocator(this.getNodeParameter('blob', i) as string);
+	const binaryPropertyName = this.getNodeParameter('binaryPropertyName', i) as string;
 
 	const response = await azureStorageApiRequest.call(
 		this,
@@ -508,9 +536,7 @@ async function executeBlobGetAll(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
 	const returnAll = this.getNodeParameter('returnAll', i) as boolean;
 	const limit = returnAll ? 0 : (this.getNodeParameter('limit', i) as number);
 	const options = this.getNodeParameter('options', i, {}) as IDataObject;
@@ -544,13 +570,7 @@ async function executeBlobGetAll(
 			qs.marker = nextMarker;
 		}
 
-		const response = await azureStorageApiRequest.call(
-			this,
-			'GET',
-			`/${container}`,
-			undefined,
-			qs,
-		);
+		const response = await azureStorageApiRequest.call(this, 'GET', `/${container}`, undefined, qs);
 		const parsed = await parseBlobList(response.body as string);
 
 		for (const blob of parsed.blobs) {
@@ -588,18 +608,10 @@ async function executeBlobGetProperties(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
-	const blob = resolveResourceLocator(
-		this.getNodeParameter('blob', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
+	const blob = resolveResourceLocator(this.getNodeParameter('blob', i) as string);
 
-	const response = await azureStorageApiRequest.call(
-		this,
-		'HEAD',
-		`/${container}/${blob}`,
-	);
+	const response = await azureStorageApiRequest.call(this, 'HEAD', `/${container}/${blob}`);
 
 	returnData.push({
 		json: {
@@ -616,24 +628,11 @@ async function executeBlobCopy(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const credentials =
-		(await this.getCredentials(
-			'azureBlobStoragePlusApi',
-		)) as ICredentialDataDecryptedObject;
-	const storageAccountUrl = (credentials.storageAccountUrl as string).replace(
-		/\/$/,
-		'',
-	);
+	const { storageAccountUrl } = await getStorageAccess(this);
 
-	const sourceContainer = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
-	const sourceBlob = resolveResourceLocator(
-		this.getNodeParameter('blob', i) as string,
-	);
-	const destContainer = resolveResourceLocator(
-		this.getNodeParameter('destContainer', i) as string,
-	);
+	const sourceContainer = resolveResourceLocator(this.getNodeParameter('container', i) as string);
+	const sourceBlob = resolveResourceLocator(this.getNodeParameter('blob', i) as string);
+	const destContainer = resolveResourceLocator(this.getNodeParameter('destContainer', i) as string);
 	const destBlobName = this.getNodeParameter('destBlobName', i) as string;
 
 	const sourceUrl = `${storageAccountUrl}/${sourceContainer}/${sourceBlob}`;
@@ -666,12 +665,8 @@ async function executeBlobSetTier(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
-	const blob = resolveResourceLocator(
-		this.getNodeParameter('blob', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
+	const blob = resolveResourceLocator(this.getNodeParameter('blob', i) as string);
 	const accessTier = this.getNodeParameter('accessTier', i) as string;
 
 	const response = await azureStorageApiRequest.call(
@@ -700,16 +695,11 @@ async function executeBlobSetMetadata(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
-	const blob = resolveResourceLocator(
-		this.getNodeParameter('blob', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
+	const blob = resolveResourceLocator(this.getNodeParameter('blob', i) as string);
 	const metadataParam = this.getNodeParameter('metadata', i) as IDataObject;
-	const metadataEntries = (
-		metadataParam.metadataValues as Array<{ key: string; value: string }>
-	) || [];
+	const metadataEntries =
+		(metadataParam.metadataValues as Array<{ key: string; value: string }>) || [];
 
 	const metadataObj: IDataObject = {};
 	for (const entry of metadataEntries) {
@@ -746,9 +736,7 @@ async function executeBlobGenerateSasUrl(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
 	const blob = resolveResourceLocator(this.getNodeParameter('blob', i) as string);
 	const validityDuration = this.getNodeParameter('validityDuration', i) as number;
 	const validityUnit = this.getNodeParameter('validityUnit', i) as string;
@@ -761,24 +749,16 @@ async function executeBlobGenerateSasUrl(
 	};
 	const unitMs = UNIT_MS[validityUnit];
 	if (unitMs === undefined) {
-		throw new NodeOperationError(
-			this.getNode(),
-			`Unsupported Validity Unit: ${validityUnit}`,
-			{ itemIndex: i },
-		);
+		throw new NodeOperationError(this.getNode(), `Unsupported Validity Unit: ${validityUnit}`, {
+			itemIndex: i,
+		});
 	}
 
 	const startsOn = parseOptionalDate.call(this, options.startsAt, 'Starts At', i);
-	const expiresAtOverride = parseOptionalDate.call(
-		this,
-		options.expiresAt,
-		'Expires At',
-		i,
-	);
+	const expiresAtOverride = parseOptionalDate.call(this, options.expiresAt, 'Expires At', i);
 
 	const baseTime = startsOn?.getTime() ?? Date.now();
-	const expiresOn =
-		expiresAtOverride ?? new Date(baseTime + validityDuration * unitMs);
+	const expiresOn = expiresAtOverride ?? new Date(baseTime + validityDuration * unitMs);
 
 	const permissionsArr = (options.permissions as string[] | undefined) ?? [];
 	const permissions = permissionsArr.length > 0 ? permissionsArr.join('') : 'r';
@@ -809,11 +789,9 @@ function parseOptionalDate(
 	if (value === undefined || value === null || value === '') return undefined;
 	const date = new Date(value as string);
 	if (Number.isNaN(date.getTime())) {
-		throw new NodeOperationError(
-			this.getNode(),
-			`Invalid ${fieldName}: ${String(value)}`,
-			{ itemIndex },
-		);
+		throw new NodeOperationError(this.getNode(), `Invalid ${fieldName}: ${String(value)}`, {
+			itemIndex,
+		});
 	}
 	return date;
 }
@@ -823,12 +801,8 @@ async function executeBlobUndelete(
 	i: number,
 	returnData: INodeExecutionData[],
 ) {
-	const container = resolveResourceLocator(
-		this.getNodeParameter('container', i) as string,
-	);
-	const blob = resolveResourceLocator(
-		this.getNodeParameter('blob', i) as string,
-	);
+	const container = resolveResourceLocator(this.getNodeParameter('container', i) as string);
+	const blob = resolveResourceLocator(this.getNodeParameter('blob', i) as string);
 
 	const response = await azureStorageApiRequest.call(
 		this,
