@@ -11,28 +11,28 @@ const bindings = require('../dist/nodes/shared/bindings.js');
 const { setCredentialFactoryForTests } = require('../dist/nodes/shared/workloadIdentity.js');
 const { getStorageAccess } = require('../dist/nodes/AzureStoragePlus/GenericFunctions.js');
 
-const TENANT = '5f21906b-8b92-4bec-98c9-ef37d3b75c0d';
-const EVERRISE = '11111111-1111-4111-8111-111111111111';
+const TENANT = '00000000-0000-4000-8000-0000000000aa';
+const SINGLE = '11111111-1111-4111-8111-111111111111';
 const MULTI = '22222222-2222-4222-8222-222222222222';
-const SFTP = 'https://sftppaywatchprod.blob.core.windows.net/';
-const PROD = 'https://stpaywatchprod.blob.core.windows.net/';
+const FILES = 'https://contosofiles.blob.core.windows.net/';
+const ARCHIVE = 'https://contosoarchive.blob.core.windows.net/';
 
 const registry = {
 	version: 1,
 	tenantId: TENANT,
 	identities: {
-		n8n_everriseattendance: { clientId: EVERRISE, workflowIds: ['iA15iMEK0VVOYZbW'], blob: { endpoints: [SFTP] } },
-		n8n_multi: {
+		'timesheet-import': { clientId: SINGLE, workflowIds: ['wfTimesheet0001'], blob: { endpoints: [FILES] } },
+		'multi-account': {
 			clientId: MULTI,
 			workflowIds: ['wfMulti'],
-			blob: { endpoints: [SFTP, PROD] },
-			cosmos: { endpoints: ['https://cosmos-paywatch-prod-001.documents.azure.com:443/'] },
-			graph: { anything: true }, // a resource type this package does not know: ignored
+			blob: { endpoints: [FILES, ARCHIVE] },
+			cosmos: { endpoints: ['https://contoso-db.documents.azure.com:443/'] },
+			futureResource: { anything: true }, // a resource type this package does not know: ignored
 		},
-		n8n_cosmosonly: {
+		'cosmos-only': {
 			clientId: '33333333-3333-4333-8333-333333333333',
 			workflowIds: ['wfCosmos'],
-			cosmos: { endpoints: ['https://cosmos-paywatch-prod-001.documents.azure.com:443/'] },
+			cosmos: { endpoints: ['https://contoso-db.documents.azure.com:443/'] },
 		},
 	},
 };
@@ -42,7 +42,7 @@ before(() => {
 	dir = mkdtempSync(join(tmpdir(), 'wi-'));
 	writeFileSync(join(dir, 'registry.json'), JSON.stringify(registry));
 	writeFileSync(join(dir, 'token'), 'projected-sa-token\n');
-	process.env.PAYWATCH_N8N_IDENTITY_BINDINGS_FILE = join(dir, 'registry.json');
+	process.env.N8N_WORKLOAD_IDENTITY_REGISTRY_FILE = join(dir, 'registry.json');
 	process.env.AZURE_FEDERATED_TOKEN_FILE = join(dir, 'token');
 	delete process.env.AZURE_AUTHORITY_HOST;
 });
@@ -91,36 +91,68 @@ function ctx({ identity, workflowId, storageAccount = '', calls = [], mode = 'pa
 describe('identity registry', () => {
 	it('parses blob and cosmos grants and ignores unknown resource types', () => {
 		const r = bindings.parseRegistry(registry);
-		assert.deepEqual(r.identities.n8n_multi.blob.endpoints, [SFTP, PROD]);
-		assert.equal(r.identities.n8n_multi.graph, undefined);
+		assert.deepEqual(r.identities['multi-account'].blob.endpoints, [FILES, ARCHIVE]);
+		assert.equal(r.identities['multi-account'].futureResource, undefined);
 	});
 
 	it('rejects a malformed blob endpoint', () => {
 		const bad = structuredClone(registry);
-		bad.identities.n8n_everriseattendance.blob.endpoints = ['https://evil.example.com/'];
-		assert.throws(() => bindings.parseRegistry(bad), /invalid Blob Storage endpoint/);
+		bad.identities['timesheet-import'].blob.endpoints = ['https://evil.example.com/'];
+		assert.throws(() => bindings.parseRegistry(bad), /invalid Blob Storage entry/);
 	});
 
 	it('rejects a workflow bound to two identities', () => {
 		const bad = structuredClone(registry);
-		bad.identities.n8n_multi.workflowIds.push('iA15iMEK0VVOYZbW');
+		bad.identities['multi-account'].workflowIds.push('wfTimesheet0001');
 		assert.throws(() => bindings.parseRegistry(bad), /bound to both/);
 	});
 });
 
-describe('getStorageAccess (Paywatch Workload Identity)', () => {
+describe('mail grants', () => {
+	it('parses mailboxes and authorizes only granted ones, case-insensitively', () => {
+		const reg = structuredClone(registry);
+		reg.identities['timesheet-import'].mail = { mailboxes: ['reports@contoso.example'] };
+		const r = bindings.parseRegistry(reg);
+		const auth = bindings.authorize(r, 'timesheet-import', 'wfTimesheet0001', 'mail');
+		assert.equal(bindings.resolveEndpoint(auth, 'Reports@Contoso.Example'), 'reports@contoso.example');
+		assert.equal(bindings.resolveEndpoint(auth), 'reports@contoso.example');
+		assert.throws(() => bindings.resolveEndpoint(auth, 'ceo@contoso.example'), /may not use/);
+	});
+
+	it('rejects a malformed mailbox and an identity without mail', () => {
+		const reg = structuredClone(registry);
+		reg.identities['timesheet-import'].mail = { mailboxes: ['Not An Address'] };
+		assert.throws(() => bindings.parseRegistry(reg), /invalid Mail entry/);
+		assert.throws(
+			() => bindings.authorize(bindings.parseRegistry(registry), 'timesheet-import', 'wfTimesheet0001', 'mail'),
+			/no Mail access/,
+		);
+	});
+
+	it('refuses identity names that could reach the prototype', () => {
+		const reg = structuredClone(registry);
+		reg.identities.__proto__x = reg.identities['timesheet-import'];
+		assert.throws(() => bindings.parseRegistry(reg), /Invalid identity name/);
+		assert.throws(
+			() => bindings.authorize(bindings.parseRegistry(registry), 'constructor', 'wfTimesheet0001', 'blob'),
+			/not in this instance's identity registry/,
+		);
+	});
+});
+
+describe('getStorageAccess (workload identity)', () => {
 	it('builds a workload identity credential for the bound identity, asking only for the storage scope', async () => {
 		const calls = [];
-		const access = await getStorageAccess(ctx({ identity: 'n8n_everriseattendance', workflowId: 'iA15iMEK0VVOYZbW', calls }));
-		assert.equal(access.storageAccountUrl, 'https://sftppaywatchprod.blob.core.windows.net');
-		assert.equal(access.token, `token-${EVERRISE}`);
-		assert.deepEqual(built, [{ tenantId: TENANT, clientId: EVERRISE, tokenFilePath: join(dir, 'token') }]);
-		assert.deepEqual(tokenRequests, [{ clientId: EVERRISE, scopes: ['https://storage.azure.com/.default'] }]);
+		const access = await getStorageAccess(ctx({ identity: 'timesheet-import', workflowId: 'wfTimesheet0001', calls }));
+		assert.equal(access.storageAccountUrl, 'https://contosofiles.blob.core.windows.net');
+		assert.equal(access.token, `token-${SINGLE}`);
+		assert.deepEqual(built, [{ tenantId: TENANT, clientId: SINGLE, tokenFilePath: join(dir, 'token') }]);
+		assert.deepEqual(tokenRequests, [{ clientId: SINGLE, scopes: ['https://storage.azure.com/.default'] }]);
 		assert.ok(!calls.some((c) => c.credentialType === 'azureBlobStoragePlusApi'));
 	});
 
 	it('reuses one credential per identity', async () => {
-		const c = ctx({ identity: 'n8n_everriseattendance', workflowId: 'iA15iMEK0VVOYZbW' });
+		const c = ctx({ identity: 'timesheet-import', workflowId: 'wfTimesheet0001' });
 		await getStorageAccess(c);
 		await getStorageAccess(c);
 		assert.equal(built.length, 1);
@@ -128,7 +160,7 @@ describe('getStorageAccess (Paywatch Workload Identity)', () => {
 
 	it('the scoped credential refuses any other token scope', async () => {
 		const wi = require('../dist/nodes/shared/workloadIdentity.js');
-		const auth = bindings.authorize(bindings.parseRegistry(registry), 'n8n_everriseattendance', 'iA15iMEK0VVOYZbW', 'blob');
+		const auth = bindings.authorize(bindings.parseRegistry(registry), 'timesheet-import', 'wfTimesheet0001', 'blob');
 		const cred = wi.getScopedCredential(auth, [wi.BLOB_SCOPE]);
 		await assert.rejects(cred.getToken('https://graph.microsoft.com/.default'), /may not request token scope/);
 		await assert.rejects(cred.getToken(wi.COSMOS_SCOPE), /may not request token scope/);
@@ -136,40 +168,40 @@ describe('getStorageAccess (Paywatch Workload Identity)', () => {
 
 	it('refuses a workflow that is not bound to the identity', async () => {
 		await assert.rejects(
-			getStorageAccess(ctx({ identity: 'n8n_everriseattendance', workflowId: 'someOtherWf' })),
-			/not bound to identity n8n_everriseattendance/,
+			getStorageAccess(ctx({ identity: 'timesheet-import', workflowId: 'someOtherWf' })),
+			/not bound to identity timesheet-import/,
 		);
 	});
 
 	it('refuses an unsaved workflow', async () => {
-		await assert.rejects(getStorageAccess(ctx({ identity: 'n8n_everriseattendance', workflowId: undefined })), /saved workflow/);
+		await assert.rejects(getStorageAccess(ctx({ identity: 'timesheet-import', workflowId: undefined })), /saved workflow/);
 	});
 
 	it('refuses an identity that is not in the registry', async () => {
-		await assert.rejects(getStorageAccess(ctx({ identity: 'n8n_nosuch', workflowId: 'x' })), /not in this instance's identity registry/);
+		await assert.rejects(getStorageAccess(ctx({ identity: 'no-such-identity', workflowId: 'x' })), /not in this instance's identity registry/);
 	});
 
 	it('refuses an identity without blob access', async () => {
-		await assert.rejects(getStorageAccess(ctx({ identity: 'n8n_cosmosonly', workflowId: 'wfCosmos' })), /no Blob Storage access/);
+		await assert.rejects(getStorageAccess(ctx({ identity: 'cosmos-only', workflowId: 'wfCosmos' })), /no Blob Storage access/);
 	});
 
 	it('requires a choice when several accounts are granted, and only accepts granted ones', async () => {
-		await assert.rejects(getStorageAccess(ctx({ identity: 'n8n_multi', workflowId: 'wfMulti' })), /choose one/);
+		await assert.rejects(getStorageAccess(ctx({ identity: 'multi-account', workflowId: 'wfMulti' })), /choose one/);
 		await assert.rejects(
-			getStorageAccess(ctx({ identity: 'n8n_multi', workflowId: 'wfMulti', storageAccount: 'https://other.blob.core.windows.net' })),
-			/may not reach/,
+			getStorageAccess(ctx({ identity: 'multi-account', workflowId: 'wfMulti', storageAccount: 'https://other.blob.core.windows.net' })),
+			/may not use/,
 		);
-		const access = await getStorageAccess(ctx({ identity: 'n8n_multi', workflowId: 'wfMulti', storageAccount: 'https://STPAYWATCHPROD.blob.core.windows.net' }));
-		assert.equal(access.storageAccountUrl, 'https://stpaywatchprod.blob.core.windows.net');
+		const access = await getStorageAccess(ctx({ identity: 'multi-account', workflowId: 'wfMulti', storageAccount: 'https://CONTOSOARCHIVE.blob.core.windows.net' }));
+		assert.equal(access.storageAccountUrl, 'https://contosoarchive.blob.core.windows.net');
 	});
 
 	it('fails cleanly when the instance has no registry', async () => {
-		const saved = process.env.PAYWATCH_N8N_IDENTITY_BINDINGS_FILE;
-		delete process.env.PAYWATCH_N8N_IDENTITY_BINDINGS_FILE;
+		const saved = process.env.N8N_WORKLOAD_IDENTITY_REGISTRY_FILE;
+		delete process.env.N8N_WORKLOAD_IDENTITY_REGISTRY_FILE;
 		try {
-			await assert.rejects(getStorageAccess(ctx({ identity: 'n8n_everriseattendance', workflowId: 'iA15iMEK0VVOYZbW' })), /not configured/);
+			await assert.rejects(getStorageAccess(ctx({ identity: 'timesheet-import', workflowId: 'wfTimesheet0001' })), /not configured/);
 		} finally {
-			process.env.PAYWATCH_N8N_IDENTITY_BINDINGS_FILE = saved;
+			process.env.N8N_WORKLOAD_IDENTITY_REGISTRY_FILE = saved;
 		}
 	});
 });
