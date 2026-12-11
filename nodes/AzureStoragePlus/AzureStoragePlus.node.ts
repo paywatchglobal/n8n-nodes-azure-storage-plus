@@ -65,10 +65,10 @@ export class AzureStoragePlus implements INodeType {
 				noDataExpression: true,
 				options: [
 					{
-						name: 'Paywatch Workload Identity',
+						name: 'Workload Identity (Workflow-Bound)',
 						value: 'paywatchWorkloadIdentity',
 						description:
-							"The n8n pod's workload identity, bound to this workflow in AKS-Terraform. No secret.",
+							"The n8n pod's Azure workload identity, bound to this workflow by the instance's identity registry. No secret.",
 					},
 					{
 						name: 'App Registration',

@@ -154,7 +154,7 @@ export interface StorageAccess {
 }
 
 /**
- * The storage account URL and a bearer token for this node, in either mode. In Paywatch Workload
+ * The storage account URL and a bearer token for this node, in either mode. In Workload
  * Identity mode both come from the identity registry: the running workflow must be bound to the
  * credential's identity, and the account must be one of the identity's granted blob endpoints.
  */

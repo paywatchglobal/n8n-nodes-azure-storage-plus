@@ -1,6 +1,6 @@
 {
     "name": "@paywatchglobal/n8n-nodes-azure-storage-plus",
-    "version": "0.4.0",
+    "version": "0.4.1",
     "description": "n8n community node for Azure Blob Storage with service principal auth, prefix filtering, and extended operations",
     "license": "MIT",
     "homepage": "https://github.com/paywatchglobal/n8n-nodes-azure-storage-plus",
