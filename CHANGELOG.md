@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.0
+
+- **Paywatch Workload Identity** authentication: a new **Authentication** parameter on the node (App Registration, Paywatch Workload Identity). The workload identity mode uses the AKS pod's federated token through `@azure/identity`, and only for a workflow that the Terraform-generated identity registry binds to the credential's identity, against a storage account granted to it, with the storage token scope only. Existing nodes have no Authentication value and keep using their app registration.
+- New credential type `paywatchWorkloadIdentityApi`, shared with `@paywatchglobal/n8n-nodes-azure-cosmos-plus` (identical `nodes/shared/` code).
+- Generate SAS URL and Copy use the same storage access path as every other operation.
+- New runtime dependencies: `@azure/identity`, `@azure/core-auth`.
+
 ## 0.3.0
 
 - Certificate authentication: the credential has an **Authentication** choice (Client Secret, Certificate). Certificate signs a PS256 client assertion with the app registration's certificate. Existing credentials keep using their client secret with no change.

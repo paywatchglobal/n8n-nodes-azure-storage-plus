@@ -24,6 +24,16 @@ import { NodeApiError, NodeOperationError } from 'n8n-workflow';
 import { Parser } from 'xml2js';
 import { firstCharLowerCase, parseBooleans, parseNumbers } from 'xml2js/lib/processors';
 
+import {
+	authorize,
+	BLOB_SCOPE,
+	CREDENTIAL_NAME,
+	getScopedCredential,
+	IdentityBindingError,
+	loadRegistry,
+} from '../shared/workloadIdentity';
+import { resolveEndpoint } from '../shared/bindings';
+
 const XMS_VERSION = '2021-12-02';
 
 // Canonical blob SAS permission order (matches Azure JS SDK BlobSASPermissions.toString()).
@@ -122,9 +132,67 @@ export function buildClientAssertion(options: {
 	return `${signingInput}.${signature.toString('base64url')}`;
 }
 
-export async function getAccessToken(
-	context: IExecuteFunctions | ILoadOptionsFunctions,
-): Promise<string> {
+export type AuthenticationMode = 'appRegistration' | 'paywatchWorkloadIdentity';
+
+type StorageContext = IExecuteFunctions | ILoadOptionsFunctions;
+
+// Node-level parameters: read once, from the first item in execute().
+function nodeParameter<T>(context: StorageContext, name: string, fallback: T): T {
+	return 'getInputData' in context
+		? (context.getNodeParameter(name, 0, fallback) as T)
+		: (context.getNodeParameter(name, fallback) as T);
+}
+
+export function authenticationMode(context: StorageContext): AuthenticationMode {
+	// Nodes saved before 0.4.0 have no Authentication parameter: they use the app registration.
+	return nodeParameter<AuthenticationMode>(context, 'authentication', 'appRegistration');
+}
+
+export interface StorageAccess {
+	storageAccountUrl: string;
+	token: string;
+}
+
+/**
+ * The storage account URL and a bearer token for this node, in either mode. In Paywatch Workload
+ * Identity mode both come from the identity registry: the running workflow must be bound to the
+ * credential's identity, and the account must be one of the identity's granted blob endpoints.
+ */
+export async function getStorageAccess(context: StorageContext): Promise<StorageAccess> {
+	if (authenticationMode(context) === 'paywatchWorkloadIdentity') {
+		const credentials = (await context.getCredentials(CREDENTIAL_NAME)) as { identity?: string };
+		try {
+			const auth = authorize(
+				loadRegistry(),
+				credentials.identity ?? '',
+				context.getWorkflow().id,
+				'blob',
+			);
+			const endpoint = resolveEndpoint(auth, nodeParameter(context, 'storageAccount', ''));
+			const accessToken = await getScopedCredential(auth, [BLOB_SCOPE]).getToken(BLOB_SCOPE);
+			if (!accessToken) {
+				throw new IdentityBindingError(`Entra issued no token for identity ${auth.identity}`);
+			}
+			const token = accessToken.token;
+			return { storageAccountUrl: endpoint.replace(/\/$/, ''), token };
+		} catch (error) {
+			if (error instanceof IdentityBindingError) {
+				throw new NodeOperationError(context.getNode(), error.message);
+			}
+			throw error;
+		}
+	}
+
+	const credentials = (await context.getCredentials(
+		'azureBlobStoragePlusApi',
+	)) as ICredentialDataDecryptedObject;
+	return {
+		storageAccountUrl: (credentials.storageAccountUrl as string).replace(/\/$/, ''),
+		token: await getAccessToken(context),
+	};
+}
+
+export async function getAccessToken(context: StorageContext): Promise<string> {
 	const credentials = (await context.getCredentials(
 		'azureBlobStoragePlusApi',
 	)) as unknown as AzureStoragePlusCredentials;
@@ -185,10 +253,7 @@ export async function azureStorageApiRequest(
 	headers: IDataObject = {},
 	encoding?: 'arraybuffer' | null,
 ): Promise<{ body: string | Buffer; headers: IDataObject; statusCode: number }> {
-	const credentials =
-		(await this.getCredentials('azureBlobStoragePlusApi')) as ICredentialDataDecryptedObject;
-	const storageAccountUrl = (credentials.storageAccountUrl as string).replace(/\/$/, '');
-	const token = await getAccessToken(this);
+	const { storageAccountUrl, token } = await getStorageAccess(this);
 
 	const options: IHttpRequestOptions = {
 		method,
@@ -217,7 +282,6 @@ export async function azureStorageApiRequest(
 		// on the credential, but Microsoft Entra client-credentials with token caching is
 		// not expressible through the built-in OAuth2 flows without redesigning the
 		// credential class — keeping manual auth here.
-		// eslint-disable-next-line @n8n/community-nodes/no-http-request-with-manual-auth
 		const response = (await this.helpers.httpRequest(options)) as {
 			body: string | Buffer;
 			headers: IDataObject;
@@ -375,9 +439,7 @@ export async function parseContainerList(
 	}
 
 	if (!Array.isArray(data.enumerationResults.containers.container)) {
-		data.enumerationResults.containers.container = [
-			data.enumerationResults.containers.container,
-		];
+		data.enumerationResults.containers.container = [data.enumerationResults.containers.container];
 	}
 
 	for (const container of data.enumerationResults.containers.container) {
@@ -419,9 +481,7 @@ export function parseHeaders(headers: IDataObject): IDataObject {
 			continue;
 		}
 
-		let newKey = key.startsWith('x-ms-')
-			? camelCase(key.replace('x-ms-', ''))
-			: camelCase(key);
+		let newKey = key.startsWith('x-ms-') ? camelCase(key.replace('x-ms-', '')) : camelCase(key);
 		newKey = newKey.replace('-', '');
 
 		const newValue = parseBooleanHeaders.includes(key)
@@ -443,9 +503,7 @@ export function parseHeaders(headers: IDataObject): IDataObject {
 	return result;
 }
 
-export async function parseXmlError(
-	xml: string,
-): Promise<{ code: string; message: string }> {
+export async function parseXmlError(xml: string): Promise<{ code: string; message: string }> {
 	const parser = new Parser({
 		explicitArray: false,
 		tagNameProcessors: [firstCharLowerCase],
@@ -479,14 +537,10 @@ export function buildTagsQueryString(tags: IDataObject): string {
 }
 
 function camelCase(str: string): string {
-	return str.replace(/[-_]+(.)?/g, (_, c: string | undefined) =>
-		c ? c.toUpperCase() : '',
-	);
+	return str.replace(/[-_]+(.)?/g, (_, c: string | undefined) => (c ? c.toUpperCase() : ''));
 }
 
-export function resolveResourceLocator(
-	param: INodeParameterResourceLocator | string,
-): string {
+export function resolveResourceLocator(param: INodeParameterResourceLocator | string): string {
 	if (typeof param === 'string') {
 		return param;
 	}
@@ -571,18 +625,12 @@ export async function generateBlobUserDelegationSas(
 	blob: string,
 	options: BlobSasOptions,
 ): Promise<BlobSasResult> {
-	const credentials = (await this.getCredentials(
-		'azureBlobStoragePlusApi',
-	)) as ICredentialDataDecryptedObject;
-	const storageAccountUrl = (credentials.storageAccountUrl as string).replace(/\/$/, '');
+	const { storageAccountUrl, token } = await getStorageAccess(this);
 	const accountName = extractAccountName.call(this, storageAccountUrl);
 
 	const permissions = canonicalizeBlobPermissions(options.permissions);
 	if (!permissions) {
-		throw new NodeOperationError(
-			this.getNode(),
-			'At least one SAS permission must be selected',
-		);
+		throw new NodeOperationError(this.getNode(), 'At least one SAS permission must be selected');
 	}
 
 	const now = Date.now();
@@ -590,10 +638,7 @@ export async function generateBlobUserDelegationSas(
 		throw new NodeOperationError(this.getNode(), 'SAS expiry must be in the future');
 	}
 	if (options.startsOn && options.startsOn.getTime() >= options.expiresOn.getTime()) {
-		throw new NodeOperationError(
-			this.getNode(),
-			'Starts At must be earlier than Expires At',
-		);
+		throw new NodeOperationError(this.getNode(), 'Starts At must be earlier than Expires At');
 	}
 
 	// User-delegation key is fetched fresh per request and signed for the SAS lifetime.
@@ -615,7 +660,13 @@ export async function generateBlobUserDelegationSas(
 		);
 	}
 
-	const key = await getUserDelegationKey.call(this, keyStart, options.expiresOn);
+	const key = await getUserDelegationKey.call(
+		this,
+		storageAccountUrl,
+		token,
+		keyStart,
+		options.expiresOn,
+	);
 
 	const se = toIsoSeconds(options.expiresOn);
 	const st = options.startsOn ? toIsoSeconds(options.startsOn) : '';
@@ -665,26 +716,28 @@ export async function generateBlobUserDelegationSas(
 	// Build the SAS query string with encodeURIComponent (RFC 3986: space => %20).
 	// URLSearchParams uses application/x-www-form-urlencoded (space => '+'), which
 	// Azure rejects for SAS values that contain spaces (e.g. response-header overrides).
-	const sasToken = ([
-		['sp', permissions],
-		['st', st],
-		['se', se],
-		['sv', sv],
-		['sr', sr],
-		['skoid', key.signedOid],
-		['sktid', key.signedTid],
-		['skt', key.signedStart],
-		['ske', key.signedExpiry],
-		['sks', key.signedService],
-		['skv', key.signedVersion],
-		['spr', spr],
-		['rscc', rscc],
-		['rscd', rscd],
-		['rsce', rsce],
-		['rscl', rscl],
-		['rsct', rsct],
-		['sig', signature],
-	] as Array<[string, string]>)
+	const sasToken = (
+		[
+			['sp', permissions],
+			['st', st],
+			['se', se],
+			['sv', sv],
+			['sr', sr],
+			['skoid', key.signedOid],
+			['sktid', key.signedTid],
+			['skt', key.signedStart],
+			['ske', key.signedExpiry],
+			['sks', key.signedService],
+			['skv', key.signedVersion],
+			['spr', spr],
+			['rscc', rscc],
+			['rscd', rscd],
+			['rsce', rsce],
+			['rscl', rscl],
+			['rsct', rsct],
+			['sig', signature],
+		] as Array<[string, string]>
+	)
 		.filter(([, v]) => v !== '')
 		.map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
 		.join('&');
@@ -706,15 +759,11 @@ export async function generateBlobUserDelegationSas(
 
 async function getUserDelegationKey(
 	this: IExecuteFunctions,
+	storageAccountUrl: string,
+	token: string,
 	start: Date,
 	expiry: Date,
 ): Promise<UserDelegationKey> {
-	const credentials = (await this.getCredentials(
-		'azureBlobStoragePlusApi',
-	)) as ICredentialDataDecryptedObject;
-	const storageAccountUrl = (credentials.storageAccountUrl as string).replace(/\/$/, '');
-	const token = await getAccessToken(this);
-
 	const xmlBody =
 		`<?xml version="1.0" encoding="utf-8"?>` +
 		`<KeyInfo><Start>${toIsoSeconds(start)}</Start>` +
@@ -722,7 +771,6 @@ async function getUserDelegationKey(
 
 	try {
 		// See note above on manual auth — same constraint applies here.
-		// eslint-disable-next-line @n8n/community-nodes/no-http-request-with-manual-auth
 		const response = (await this.helpers.httpRequest({
 			method: 'POST',
 			url: `${storageAccountUrl}/?restype=service&comp=userdelegationkey`,
@@ -773,10 +821,7 @@ export function canonicalizeBlobPermissions(input: string): string {
 		.join('');
 }
 
-function extractAccountName(
-	this: IExecuteFunctions,
-	storageAccountUrl: string,
-): string {
+function extractAccountName(this: IExecuteFunctions, storageAccountUrl: string): string {
 	let parsed: URL;
 	try {
 		parsed = new URL(storageAccountUrl);
